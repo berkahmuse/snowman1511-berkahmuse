@@ -1,296 +1,441 @@
 #!/usr/bin/env python3
-"""Snowman lifeguard on his first beach job, bravely pretending not to melt.
-Deterministic, programmatic PIL illustration. Writes /output/entry.png (1024x1024).
-No external assets, no network, no text."""
+"""Snowman lifeguard, first day on the beach. Pure stdlib rasterizer + PNG."""
 import math
 import os
-from PIL import Image, ImageDraw
+import struct
+import zlib
 
-S = 3                      # supersample factor
-W = 1024 * S
-NAVY = (31, 58, 95, 255)
-WHITE = (255, 255, 255, 255)
-SNOW = (248, 252, 255, 255)
-SNOW_SH = (196, 226, 244, 255)
-RED = (232, 57, 65, 255)
-RED_D = (178, 34, 48, 255)
-ORANGE = (245, 124, 32, 255)
-BROWN = (110, 72, 40, 255)
-
-img = Image.new("RGBA", (W, W), (135, 206, 250, 255))
-d = ImageDraw.Draw(img, "RGBA")
+S = 2                      # supersample factor
+W = H = 1024
+DW = W * S
+buf = bytearray(DW * DW * 3)
 
 
-def sc(v):
-    return v * S
+def mix(a, b, t):
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    return (int(a[0] + (b[0] - a[0]) * t),
+            int(a[1] + (b[1] - a[1]) * t),
+            int(a[2] + (b[2] - a[2]) * t))
 
 
-def box(x0, y0, x1, y1):
-    return [sc(x0), sc(y0), sc(x1), sc(y1)]
+def span(y, x0, x1, col):
+    if y < 0 or y >= DW:
+        return
+    if x0 < 0:
+        x0 = 0
+    if x1 >= DW:
+        x1 = DW - 1
+    if x1 < x0:
+        return
+    i = (y * DW + x0) * 3
+    n = x1 - x0 + 1
+    buf[i:i + n * 3] = bytes(col) * n
 
 
-def ell(x0, y0, x1, y1, fill, outline=None, width=1):
-    d.ellipse(box(x0, y0, x1, y1), fill=fill,
-              outline=outline, width=max(1, int(sc(width))))
+def blend_px(x, y, col, a):
+    if a <= 0.0 or x < 0 or y < 0 or x >= DW or y >= DW:
+        return
+    if a > 1.0:
+        a = 1.0
+    i = (y * DW + x) * 3
+    ia = 1.0 - a
+    buf[i] = int(buf[i] * ia + col[0] * a)
+    buf[i + 1] = int(buf[i + 1] * ia + col[1] * a)
+    buf[i + 2] = int(buf[i + 2] * ia + col[2] * a)
 
 
-def rrect(x0, y0, x1, y1, r, fill, outline=None, width=1):
-    d.rounded_rectangle(box(x0, y0, x1, y1), radius=sc(r), fill=fill,
-                        outline=outline, width=max(1, int(sc(width))))
+def rect(x, y, w, h, col, col2=None):
+    x0, y0 = int(x * S), int(y * S)
+    x1, y1 = int((x + w) * S) - 1, int((y + h) * S) - 1
+    for yy in range(y0, y1 + 1):
+        c = mix(col, col2, (yy - y0) / max(1, y1 - y0)) if col2 else col
+        span(yy, x0, x1, c)
 
 
-def line(pts, fill, width=1):
-    d.line([(sc(x), sc(y)) for x, y in pts], fill=fill,
-           width=max(1, int(sc(width))), joint="curve")
+def ellipse(cx, cy, rx, ry, col, col2=None):
+    cx, cy, rx, ry = cx * S, cy * S, rx * S, ry * S
+    y0, y1 = int(cy - ry), int(cy + ry)
+    for yy in range(y0, y1 + 1):
+        t = (yy - cy) / ry
+        if t < -1.0 or t > 1.0:
+            continue
+        dx = rx * math.sqrt(max(0.0, 1.0 - t * t))
+        c = mix(col, col2, (t + 1.0) * 0.5) if col2 else col
+        span(yy, int(cx - dx), int(cx + dx), c)
 
 
-def poly(pts, fill, outline=None, width=1):
-    p = [(sc(x), sc(y)) for x, y in pts]
-    d.polygon(p, fill=fill)
-    if outline:
-        d.line(p + [p[0]], fill=outline, width=max(1, int(sc(width))), joint="curve")
+def poly(pts, col, col2=None):
+    p = [(x * S, y * S) for x, y in pts]
+    ys = [q[1] for q in p]
+    y0, y1 = int(min(ys)), int(max(ys))
+    n = len(p)
+    for yy in range(y0, y1 + 1):
+        yv = yy + 0.5
+        xs = []
+        for i in range(n):
+            ax, ay = p[i]
+            bx, by = p[(i + 1) % n]
+            if (ay <= yv < by) or (by <= yv < ay):
+                xs.append(ax + (yv - ay) * (bx - ax) / (by - ay))
+        if len(xs) < 2:
+            continue
+        xs.sort()
+        c = mix(col, col2, (yy - y0) / max(1, y1 - y0)) if col2 else col
+        for i in range(0, len(xs) - 1, 2):
+            span(yy, int(xs[i]), int(xs[i + 1]), c)
 
 
-def arc(x0, y0, x1, y1, a0, a1, fill, width=1):
-    d.arc(box(x0, y0, x1, y1), a0, a1, fill=fill, width=max(1, int(sc(width))))
+def line(x1, y1, x2, y2, w, col):
+    x1, y1, x2, y2, w = x1 * S, y1 * S, x2 * S, y2 * S, w * S
+    r = w * 0.5
+    bx0, bx1 = int(min(x1, x2) - r - 1), int(max(x1, x2) + r + 1)
+    by0, by1 = int(min(y1, y2) - r - 1), int(max(y1, y2) + r + 1)
+    dx, dy = x2 - x1, y2 - y1
+    L2 = dx * dx + dy * dy or 1.0
+    for yy in range(by0, by1 + 1):
+        for xx in range(bx0, bx1 + 1):
+            t = ((xx - x1) * dx + (yy - y1) * dy) / L2
+            t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+            px, py = x1 + t * dx - xx, y1 + t * dy - yy
+            d2 = px * px + py * py
+            rr = r + 0.5
+            if d2 > rr * rr:
+                continue
+            a = rr - math.sqrt(d2)
+            if a > 0.0:
+                blend_px(xx, yy, col, a)
 
 
-def drop(cx, cy, r, fill=(120, 200, 245, 235)):
-    """A teardrop."""
-    poly([(cx, cy - r * 1.7), (cx - r * 0.85, cy + r * 0.4),
-          (cx + r * 0.85, cy + r * 0.4)], fill)
-    ell(cx - r, cy - r * 0.2, cx + r, cy + r * 1.5, fill)
-    ell(cx - r * 0.45, cy + r * 0.15, cx - r * 0.05, cy + r * 0.75,
-        (255, 255, 255, 190))
+def polyline(pts, w, col):
+    for i in range(len(pts) - 1):
+        line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], w, col)
 
 
-# ---------- sky gradient ----------
-for y in range(0, 430):
-    t = y / 430
-    c = (int(96 + 110 * t), int(190 + 55 * t), int(248 + 6 * t), 255)
-    d.line([(0, sc(y)), (W, sc(y) + S)], fill=c, width=S + 1)
+def bez(p0, p1, p2, w, col, steps=26):
+    prev = p0
+    for i in range(1, steps + 1):
+        t = i / steps
+        u = 1.0 - t
+        q = (u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+             u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1])
+        line(prev[0], prev[1], q[0], q[1], w, col)
+        prev = q
 
-# sun, top-left, with rays
-sx, sy = 138, 128
-for i in range(12):
-    a = i * math.pi / 6
-    line([(sx + 88 * math.cos(a), sy + 88 * math.sin(a)),
-          (sx + 122 * math.cos(a), sy + 122 * math.sin(a))],
-         (255, 196, 64, 255), 13)
-ell(sx - 82, sy - 82, sx + 82, sy + 82, (255, 214, 74, 255), (240, 160, 40, 255), 5)
-ell(sx - 58, sy - 62, sx + 20, sy - 6, (255, 236, 150, 160))
 
-# clouds
-def cloud(cx, cy, k=1.0):
-    for dx, dy, r in [(-70, 8, 42), (-28, -16, 56), (30, -12, 50), (74, 10, 38), (0, 14, 52)]:
-        ell(cx + (dx - r) * k, cy + (dy - r * 0.72) * k,
-            cx + (dx + r) * k, cy + (dy + r * 0.72) * k, (255, 255, 255, 235))
-cloud(812, 108, 1.0)
-cloud(430, 78, 0.62)
-cloud(958, 238, 0.55)
+def ring(cx, cy, rx, ry, w, col_fn, a0=-math.pi, a1=math.pi):
+    """Elliptical ring; col_fn(angle)->colour or None to skip."""
+    cx, cy, rx, ry, w = cx * S, cy * S, rx * S, ry * S, w * S
+    pad = w * 0.5 + 2
+    bx0, bx1 = int(cx - rx - pad), int(cx + rx + pad)
+    by0, by1 = int(cy - ry - pad), int(cy + ry + pad)
+    for yy in range(by0, by1 + 1):
+        for xx in range(bx0, bx1 + 1):
+            nx, ny = (xx - cx) / rx, (yy - cy) / ry
+            q = math.sqrt(nx * nx + ny * ny)
+            if q < 0.001:
+                continue
+            grad = math.sqrt((nx / (rx * q)) ** 2 + (ny / (ry * q)) ** 2)
+            d = abs(q - 1.0) / grad if grad > 0 else 999.0
+            a = w * 0.5 + 0.5 - d
+            if a <= 0.0:
+                continue
+            ang = math.atan2(ny, nx)
+            if ang < a0 or ang > a1:
+                continue
+            col = col_fn(ang)
+            if col is not None:
+                blend_px(xx, yy, col, a)
 
-# seagulls
-for gx, gy, k in [(700, 190, 1.0), (782, 238, 0.75), (268, 232, 0.8)]:
-    arc(gx - 34 * k, gy - 16 * k, gx, gy + 18 * k, 200, 345, NAVY, 5)
-    arc(gx, gy - 16 * k, gx + 34 * k, gy + 18 * k, 195, 340, NAVY, 5)
 
-# ---------- sea ----------
-for y in range(408, 648):
-    t = (y - 408) / 240
-    c = (int(24 + 40 * t), int(150 + 55 * t), int(205 + 30 * t), 255)
-    d.line([(0, sc(y)), (W, sc(y) + S)], fill=c, width=S + 1)
-# wave foam arcs
-for row, (wy, amp, step) in enumerate([(452, 13, 128), (512, 15, 150), (574, 16, 138)]):
-    for x in range(-40, 1080, step):
-        off = 34 if row % 2 else 0
-        arc(x + off, wy - amp, x + off + 92, wy + amp, 180, 360,
-            (255, 255, 255, 205), 7)
-# sparkles
-for x, y in [(120, 492), (880, 470), (760, 548), (180, 590), (930, 600), (70, 545)]:
-    line([(x - 16, y), (x + 16, y)], (255, 255, 255, 220), 6)
+def dot(cx, cy, r, col, col2=None):
+    ellipse(cx, cy, r, r, col, col2)
 
-# ---------- sand ----------
-poly([(0, 640), (1024, 612), (1024, 1024), (0, 1024)], (250, 219, 152, 255))
-# wet-sand band + shoreline foam
-poly([(0, 640), (1024, 612), (1024, 668), (0, 700)], (240, 198, 128, 255))
-for x in range(-30, 1080, 118):
-    arc(x, 612 + (x % 3) * 4, x + 104, 652 + (x % 3) * 4, 15, 165,
-        (255, 255, 255, 235), 10)
-# sand speckles (fixed pseudo-random pattern)
-for i in range(90):
-    x = (i * 173 + 41) % 1000 + 10
-    y = 700 + (i * 97 + 13) % 300
-    ell(x, y, x + 7, y + 4, (232, 188, 110, 170))
 
-# ---------- lifeguard chair (behind snowman) ----------
-# legs (splayed), drawn before body
-for (x0, x1) in [(392, 330), (632, 700)]:
-    line([(x0, 600), (x1, 912)], NAVY, 44)
-    line([(x0, 600), (x1, 912)], WHITE, 32)
-# cross braces
-line([(362, 760), (668, 700)], (225, 238, 248, 255), 20)
-line([(668, 800), (356, 846)], (225, 238, 248, 255), 20)
-# ladder rungs centre
-for i, y in enumerate([668, 728, 788, 848]):
-    wdt = 92 + i * 14
-    rrect(512 - wdt, y, 512 + wdt, y + 24, 10, WHITE, NAVY, 4)
-# striped canopy roof of the lifeguard tower
-for px in (322, 702):
-    line([(px, 210), (px, 640)], NAVY, 26)
-    line([(px, 210), (px, 640)], WHITE, 17)
-for px in (322, 702):
-    ell(px-20, 188, px+20, 228, RED, NAVY, 5)
-# backrest
-rrect(330, 286, 694, 640, 36, (255, 244, 238, 255), NAVY, 6)
-for i in range(5):  # red slats
-    y = 330 + i * 62
-    rrect(356, y, 668, y + 34, 16, RED if i % 2 == 0 else WHITE, None)
-# seat platform
-rrect(340, 600, 690, 652, 18, RED, NAVY, 6)
-rrect(340, 600, 690, 626, 14, (255, 120, 120, 255))
+# ---------------------------------------------------------------- palette
+INK = (43, 52, 66)
+SKY_T, SKY_B = (46, 169, 214), (190, 238, 245)
+SEA_T, SEA_B = (18, 138, 168), (64, 196, 196)
+SAND_T, SAND_B = (252, 226, 160), (238, 190, 112)
+SNOW_T, SNOW_B = (255, 255, 255), (196, 224, 240)
+RED, RED_D = (226, 44, 48), (168, 26, 36)
+WOOD, WOOD_D = (170, 116, 72), (122, 78, 46)
+CREAM = (255, 248, 232)
 
-# ---------- rescue buoy hanging on right post ----------
-bx, by, br = 724, 520, 92
-ell(bx - br, by - br, bx + br, by + br, WHITE, NAVY, 6)
-for a0 in (15, 105, 195, 285):   # red segments
-    d.pieslice(box(bx - br, by - br, bx + br, by + br), a0, a0 + 55,
-               fill=RED, outline=NAVY, width=int(sc(4)))
-ell(bx - 46, by - 46, bx + 46, by + 46, (70, 180, 220, 255), NAVY, 6)
 
-# ---------- snowman body (sagging, melting) ----------
-# lower body: wide sagging blob spilling over the seat
-ell(352, 428, 676, 688, SNOW_SH, NAVY, 6)
-ell(360, 434, 660, 664, SNOW)                          # lit mass, shade crescent below
-# melt drips hanging off the belly over the seat edge
-for cx, ln in [(408, 66), (478, 92), (560, 58), (626, 80)]:
-    rrect(cx - 15, 620, cx + 15, 620 + ln, 15, SNOW, NAVY, 4)
-    ell(cx - 15, 612 + ln, cx + 15, 644 + ln, SNOW)
-# buttons
-for cy in (520, 578):
-    ell(498, cy - 14, 526, cy + 14, NAVY)
-    ell(503, cy - 9, 513, cy + 1, (255, 255, 255, 200))
-# red lifeguard sash across body
-poly([(404, 478), (444, 458), (632, 606), (596, 632)], RED, NAVY, 4)
-ell(520, 528, 566, 574, (255, 214, 74, 255), NAVY, 4)  # badge disc (no symbol)
+def draw():
+    # ---- sky
+    rect(0, 0, W, 452, SKY_T, SKY_B)
+    # sun, top right, with blunt rays
+    sx, sy = 862, 128
+    for k in range(12):
+        a = k * math.pi / 6.0 + 0.26
+        line(sx + 96 * math.cos(a), sy + 96 * math.sin(a),
+             sx + 132 * math.cos(a), sy + 132 * math.sin(a), 13, (255, 196, 64))
+    dot(sx, sy, 88, (255, 214, 74), (255, 176, 48))
+    dot(sx, sy, 70, (255, 226, 110), (255, 198, 66))
+    # heat wiggles dropping from the sun toward the snowman
+    for hx in (730, 782, 834):
+        pts = [(hx + 10 * math.sin((yy - 210) / 28.0), yy) for yy in range(222, 300, 15)]
+        polyline(pts, 6, (255, 170, 70))
+    # clouds
+    for cx, cy, sc in ((150, 108, 1.0), (430, 74, 0.72), (640, 150, 0.55)):
+        for ox, oy, rx, ry in ((-70, 14, 72, 34), (0, -12, 84, 44), (74, 16, 66, 32), (0, 22, 96, 30)):
+            ellipse(cx + ox * sc, cy + oy * sc, rx * sc, ry * sc, (255, 255, 255))
+        ellipse(cx, cy + 30 * sc, 92 * sc, 22 * sc, (214, 240, 248))
+    # gulls
+    for gx, gy, gs in ((300, 196, 1.0), (392, 238, 0.7), (96, 268, 0.8)):
+        bez((gx - 30 * gs, gy), (gx - 12 * gs, gy - 16 * gs), (gx, gy), 6, (52, 84, 104))
+        bez((gx, gy), (gx + 12 * gs, gy - 16 * gs), (gx + 30 * gs, gy), 6, (52, 84, 104))
 
-# ---------- arms (stick) ----------
-# left arm raised high, confident wave
-line([(392, 500), (286, 392)], BROWN, 17)
-for dx, dy in [(-38, -34), (-6, -52), (30, -40)]:
-    line([(286, 392), (286 + dx, 392 + dy)], BROWN, 11)
-# right arm drooping, melting, dripping
-line([(636, 512), (742, 618)], BROWN, 17)
-for dx, dy in [(6, 44), (38, 30), (46, -4)]:
-    line([(742, 618), (742 + dx, 618 + dy)], BROWN, 11)
-drop(770, 706, 15)
-drop(728, 664, 11)
+    # ---- sea
+    rect(0, 438, W, 212, SEA_T, SEA_B)
+    rect(0, 438, W, 7, (226, 250, 248))
+    # sun glitter on water
+    for i in range(46):
+        gx = 700 + (i * 67) % 300
+        gy = 462 + (i * 41) % 168
+        gw = 16 + (i * 13) % 34
+        line(gx, gy, gx + gw, gy, 5, (255, 236, 160))
+    for i in range(30):
+        gx = (i * 173) % 980 + 10
+        gy = 466 + (i * 57) % 170
+        line(gx, gy, gx + 26 + (i * 11) % 30, gy, 5, (168, 232, 232))
+    # distant sailboat
+    poly([(398, 500), (398, 446), (436, 500)], (255, 255, 255))
+    poly([(390, 500), (390, 460), (366, 500)], (255, 214, 120))
+    poly([(358, 504), (444, 504), (428, 524), (372, 524)], RED)
 
-# ---------- head (big, expressive, tilted features) ----------
-hx, hy, hr = 512, 322, 142
-ell(hx - hr, hy - hr, hx + hr, hy + hr, SNOW_SH, NAVY, 6)
-ell(hx - hr + 6, hy - hr + 4, hx + hr - 14, hy + hr - 22, SNOW)
-ell(hx - 104, hy - 116, hx + 6, hy - 16, (255, 255, 255, 255))
-# neck shadow separating head from body
-arc(hx - 92, hy + 96, hx + 92, hy + 168, 15, 165, (150, 195, 228, 255), 12)
-# melt drips off chin / cheeks
-for cx, ln in [(420, 44), (512, 60), (604, 38)]:
-    rrect(cx - 12, hy + hr - 26, cx + 12, hy + hr - 26 + ln, 12, SNOW, NAVY, 4)
-# rosy cheeks
-ell(404, 356, 462, 396, (255, 150, 150, 175))
-ell(566, 348, 624, 388, (255, 150, 150, 175))
+    # ---- sand with a curved shoreline
+    shore = [(0, 648)]
+    for x in range(0, 1025, 64):
+        shore.append((x, 648 - 26 * math.sin(x / 1024.0 * math.pi) + 8 * math.sin(x / 90.0)))
+    shore += [(1024, 648), (1024, 1024), (0, 1024)]
+    poly(shore, SAND_T, SAND_B)
+    # foam scallops along the shore
+    for x in range(24, 1024, 76):
+        y = 646 - 26 * math.sin(x / 1024.0 * math.pi) + 8 * math.sin(x / 90.0)
+        ellipse(x, y, 44, 13, (255, 255, 255))
+        ellipse(x + 34, y + 16, 30, 9, (240, 252, 250))
+    # sand speckles
+    for i in range(260):
+        x = (i * 389 + 53) % 1000 + 12
+        y = 700 + (i * 211) % 306
+        dot(x, y, 2.6, (222, 172, 96) if i % 3 else (255, 240, 196))
 
-# red lifeguard cap perched on top, sliding with the melt
-d.pieslice(box(408, 150, 640, 300), 180, 360, fill=RED, outline=NAVY, width=int(sc(5)))
-ell(560, 196, 700, 232, RED_D, NAVY, 5)          # brim to the right
-ell(500, 158, 548, 190, (255, 130, 130, 255))    # cap highlight
-# sunglasses slipping diagonally (right side lower)
-# left lens higher, right lens dropped -> melting joke
-def lens(cx, cy):
-    rrect(cx - 56, cy - 40, cx + 56, cy + 42, 34, (28, 34, 48, 255), NAVY, 5)
-    line([(cx - 34, cy + 22), (cx + 6, cy - 26)], (170, 220, 250, 230), 13)
-    line([(cx + 2, cy + 26), (cx + 34, cy - 14)], (170, 220, 250, 160), 8)
-lens(448, 292)
-lens(580, 322)
-line([(504, 300), (524, 312)], NAVY, 10)               # bridge, slanted
-line([(392, 282), (376, 268)], NAVY, 9)                # temple arms
-line([(636, 330), (652, 340)], NAVY, 9)
-# one worried-but-brave eyebrow peeking above glasses
-arc(408, 222, 492, 262, 195, 330, NAVY, 9)
+    # ---- lifeguard tower (left, behind hero)
+    tx = 196
+    # legs + cross braces
+    for (x1, y1, x2, y2) in ((tx - 118, 884, tx - 70, 566), (tx + 118, 884, tx + 70, 566),
+                              (tx - 104, 884, tx + 62, 640), (tx + 104, 884, tx - 62, 640)):
+        line(x1, y1, x2, y2, 17, WOOD_D)
+        line(x1, y1, x2, y2, 11, WOOD)
+    # ramp with rungs
+    poly([(tx + 112, 580), (tx + 250, 896), (tx + 208, 896), (tx + 70, 600)], WOOD)
+    for i in range(7):
+        t = i / 6.0
+        rx0 = tx + 92 + 138 * t
+        ry0 = 604 + 272 * t
+        line(rx0 - 16, ry0, rx0 + 20, ry0 - 8, 7, WOOD_D)
+    # hut
+    rect(tx - 108, 392, 216, 176, CREAM, (240, 226, 198))
+    for i in range(4):  # red stripes
+        rect(tx - 108 + i * 56, 392, 27, 176, RED, RED_D)
+    # window opening over stripes
+    rect(tx - 58, 424, 116, 92, (38, 84, 108), (86, 160, 186))
+    line(tx, 424, tx, 516, 7, CREAM)
+    rect(tx - 66, 416, 132, 10, WOOD_D)
+    rect(tx - 66, 514, 132, 10, WOOD_D)
+    # platform + rails
+    rect(tx - 132, 560, 264, 20, WOOD, WOOD_D)
+    for rx0 in range(tx - 124, tx + 125, 36):
+        line(rx0, 560, rx0, 522, 8, WOOD_D)
+    line(tx - 128, 524, tx + 128, 524, 9, WOOD)
+    # roof
+    poly([(tx - 142, 404), (tx, 302), (tx + 142, 404)], RED, RED_D)
+    poly([(tx - 108, 404), (tx, 330), (tx + 108, 404)], (198, 36, 44))
+    # flag (plain, no text)
+    line(tx, 310, tx, 238, 8, WOOD_D)
+    poly([(tx, 240), (tx + 76, 258), (tx, 282)], RED)
+    # spare lifebuoy hanging on the hut
+    ring(tx - 132, 486, 40, 40, 22,
+         lambda a: RED if int((a + math.pi) / (math.pi / 2)) % 2 == 0 else (255, 255, 255))
+    ring(tx - 132, 486, 51, 51, 4, lambda a: (150, 60, 60))
+    ring(tx - 132, 486, 29, 29, 4, lambda a: (150, 60, 60))
 
-# carrot nose drooping down-right (bent, wilted)
-poly([(498, 326), (652, 424), (498, 382)], ORANGE, (190, 84, 20, 255), 4)
-line([(552, 362), (540, 388)], (190, 84, 20, 255), 5)
-line([(592, 388), (582, 408)], (190, 84, 20, 255), 5)
-drop(652, 452, 12)
+    # ---- palm, right edge, leaning in (its shade misses the hero)
+    bez((1018, 1010), (1002, 720), (952, 472), 26, (146, 102, 62))
+    bez((1018, 1010), (1002, 720), (952, 472), 15, (178, 132, 84))
+    for ang, ln in ((-2.95, 148), (-2.4, 206), (-1.8, 210), (-1.2, 188), (-0.6, 164)):
+        ex = 952 + ln * math.cos(ang)
+        ey = 472 + ln * math.sin(ang) * 0.6 + 74
+        mx = 952 + ln * 0.55 * math.cos(ang)
+        my = 472 + ln * 0.55 * math.sin(ang) * 0.6 - 40
+        bez((952, 472), (mx, my), (ex, ey), 16, (34, 150, 84))
+        bez((952, 472), (mx, my), (ex, ey), 7, (66, 184, 104))
+    dot(936, 492, 19, (120, 84, 48))
+    dot(970, 500, 17, (140, 100, 56))
 
-# confident grin + whistle at mouth corner on lanyard
-arc(452, 352, 580, 448, 18, 128, NAVY, 10)
-# whistle
-wx, wy = 602, 452
-rrect(wx - 42, wy - 26, wx + 42, wy + 30, 20, RED, NAVY, 5)
-rrect(wx - 88, wy - 12, wx - 38, wy + 10, 8, (255,170,170,255), NAVY, 4)  # mouthpiece
-ell(wx - 2, wy - 26, wx + 26, wy + 2, RED_D, NAVY, 4)         # top hole bump
-# lanyard down to neck
-arc(452, 398, 640, 540, 25, 155, RED_D, 8)
-# whistle sound arcs
-arc(650, 414, 706, 490, -50, 50, NAVY, 7)
+    # ---- hero shadow + melt puddle
+    ellipse(628, 952, 300, 62, (226, 176, 104))
+    ellipse(618, 944, 272, 56, (168, 222, 240), (116, 196, 228))
+    ellipse(560, 930, 150, 30, (214, 244, 252))
+    for px, py, pr in ((392, 936, 44), (852, 928, 52), (782, 972, 66), (470, 976, 58)):
+        ellipse(px, py, pr, pr * 0.32, (150, 214, 236))
+        ellipse(px - pr * 0.25, py - 5, pr * 0.45, pr * 0.14, (226, 248, 254))
 
-# flying melt/sweat drops around head
-drop(348, 238, 15)
-drop(678, 222, 17)
-drop(706, 318, 12)
-drop(330, 352, 11)
+    # ---- stick arms (behind body): left raised "STOP", right pointing
+    arm = (96, 62, 38)
+    polyline([(486, 618), (382, 540), (330, 428)], 17, arm)          # left upper
+    for fx, fy in ((300, 372), (330, 360), (360, 376)):               # twig fingers
+        line(330, 428, fx, fy, 11, arm)
+    polyline([(726, 622), (842, 668), (928, 640)], 17, arm)          # right, pointing
+    for fx, fy in ((968, 612), (976, 644), (962, 676)):
+        line(928, 640, fx, fy, 11, arm)
 
-# ---------- giant puddle under the chair ----------
-ell(196, 866, 838, 992, (96, 190, 238, 255), NAVY, 5)
-ell(238, 884, 796, 972, (140, 214, 250, 255))
-ell(300, 896, 560, 940, (215, 244, 255, 220))          # sky reflection
-# ripples where drips land
-for cx, cy, rw in [(408, 922, 62), (560, 940, 78), (690, 918, 52)]:
-    arc(cx - rw, cy - rw // 4, cx + rw, cy + rw // 4, 0, 360,
-        (255, 255, 255, 220), 6)
-    arc(cx - rw // 2, cy - rw // 8, cx + rw // 2, cy + rw // 8, 0, 360,
-        (255, 255, 255, 180), 5)
-# drip stream from seat to puddle
-for cx in (478, 626):
-    line([(cx, 716), (cx, 884)], (140, 214, 250, 200), 9)
-drop(478, 800, 13)
-drop(626, 772, 11)
-# little snow lumps floating in puddle
-for cx, cy, r in [(330, 946, 26), (716, 952, 20)]:
-    ell(cx - r, cy - r * 0.55, cx + r, cy + r * 0.55, SNOW, NAVY, 4)
+    # ---- snowman body: three sagging tiers, leaning a touch
+    ellipse(612, 826, 228, 158, SNOW_T, SNOW_B)                      # base
+    ring(612, 826, 228, 158, 5, lambda a: (150, 190, 214))
+    ellipse(604, 636, 172, 152, SNOW_T, SNOW_B)                      # belly
+    ring(604, 636, 172, 152, 5, lambda a: (150, 190, 214))
+    # glossy melt sheen + drips on the belly
+    for dx, dy, dl in ((478, 700, 64), (712, 676, 84), (648, 748, 52)):
+        bez((dx, dy), (dx - 6, dy + dl * 0.6), (dx, dy + dl), 15, (206, 234, 248))
+        dot(dx, dy + dl + 8, 11, (190, 226, 246))
+    # coal buttons, the lowest one sliding off in the melt
+    dot(604, 706, 14, INK)
+    dot(644, 758, 13, INK)
+    bez((612, 720), (632, 740), (642, 748), 6, (170, 210, 232))
 
-# chair feet in puddle (redraw tips over water)
-ell(300, 896, 372, 926, (140, 214, 250, 160))
-ell(656, 896, 728, 926, (140, 214, 250, 160))
+    # ---- lifebuoy worn round the waist, tilted, half-slipping
+    def buoy_col(a):
+        seg = int((a + math.pi) / (math.pi / 4.0))
+        return RED if seg % 2 == 0 else (255, 255, 255)
+    ring(606, 726, 202, 84, 46, buoy_col, -0.55, math.pi + 0.55)
+    ring(606, 726, 225, 107, 5, lambda a: (150, 60, 60), -0.48, math.pi + 0.48)
+    ring(606, 726, 179, 61, 5, lambda a: (170, 120, 120), -0.4, math.pi + 0.4)
 
-# ---------- bucket & spade, starfish, shell ----------
-# bucket bottom-left
-poly([(96, 830), (196, 830), (182, 934), (110, 934)], RED, NAVY, 5)
-rrect(88, 812, 204, 844, 12, RED_D, NAVY, 5)
-arc(104, 762, 188, 838, 180, 360, NAVY, 7)             # handle
-ell(112, 792, 180, 828, (250, 219, 152, 255))          # sand mound in bucket
-# spade leaning on bucket
-line([(252, 820), (226, 892)], (46, 160, 90, 255), 15)
-arc(228, 798, 278, 842, 180, 360, (46, 160, 90, 255), 12)
-poly([(196, 884), (258, 884), (244, 950), (227, 966), (210, 950)], (46, 190, 110, 255), NAVY, 4)
-# starfish bottom-right
-cx, cy = 902, 934
-pts = []
-for i in range(10):
-    a = -math.pi / 2 + i * math.pi / 5
-    r = 54 if i % 2 == 0 else 24
-    pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
-poly(pts, (250, 150, 80, 255), (190, 96, 40, 255), 4)
-ell(cx - 9, cy - 9, cx + 9, cy + 9, (190, 96, 40, 255))
-# shell
-arc(842, 806, 918, 872, 180, 360, (255, 183, 197, 255), 26)
-line([(880, 812), (880, 862)], (220, 120, 150, 255), 6)
-line([(856, 824), (866, 862)], (220, 120, 150, 255), 6)
-line([(904, 824), (894, 862)], (220, 120, 150, 255), 6)
+    # ---- head
+    ellipse(616, 446, 136, 126, SNOW_T, SNOW_B)
+    ring(616, 446, 136, 126, 5, lambda a: (150, 190, 214))
+    ellipse(562, 398, 46, 62, (255, 255, 255))
+    # chin drip + flying sweat
+    bez((676, 548), (684, 584), (676, 612), 13, (206, 234, 248))
+    dot(676, 624, 10, (190, 226, 246))
+    for dx, dy in ((452, 392), (428, 452), (788, 384), (806, 452)):
+        dot(dx, dy, 9, (120, 205, 240))
+        poly([(dx - 8, dy - 4), (dx + 8, dy - 4), (dx, dy - 24)], (120, 205, 240))
+    # red lifeguard cap with a big brim shading nothing useful
+    ellipse(616, 352, 122, 66, RED, RED_D)
+    ellipse(622, 388, 152, 24, RED, RED_D)
+    ellipse(616, 334, 72, 11, (255, 255, 255))
 
-out = img.convert("RGB").resize((1024, 1024), Image.LANCZOS)
-dest = os.environ.get("ENTRY_OUT", "/output/entry.png")
-os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
-out.save(dest, format="PNG", optimize=True)
-print("wrote", dest, out.size)
+    # stern brows, eyes glancing sideways at the sea
+    line(520, 424, 584, 444, 15, INK)
+    line(712, 424, 650, 444, 15, INK)
+    dot(554, 466, 15, INK)
+    dot(680, 466, 15, INK)
+    dot(549, 460, 5, (255, 255, 255))
+    dot(675, 460, 5, (255, 255, 255))
+    # rosy, overheating cheeks
+    ellipse(508, 516, 28, 18, (255, 158, 150))
+    ellipse(694, 548, 24, 14, (255, 158, 150))
+    # drooping carrot nose with a sunscreen stripe
+    poly([(606, 478), (792, 548), (612, 526)], (244, 122, 32), (214, 88, 22))
+    ellipse(610, 502, 13, 25, (244, 122, 32))
+    line(678, 494, 682, 528, 9, (196, 78, 20))
+    line(726, 512, 728, 540, 8, (196, 78, 20))
+    line(644, 486, 648, 522, 14, (255, 255, 255))
+    # small, determined, slightly wobbly mouth
+    pts = [(552, 546), (574, 556), (596, 550), (618, 558), (640, 548)]
+    polyline(pts, 8, INK)
+
+    # whistle on a lanyard, ready for action
+    polyline([(542, 562), (604, 634), (666, 562)], 7, RED_D)
+    ellipse(604, 650, 32, 23, (250, 196, 52), (226, 156, 30))
+    rect(626, 636, 32, 13, (250, 196, 52))
+    dot(596, 646, 8, (146, 96, 20))
+
+    # ---- foreground props
+    # bucket of ice cubes, already soup
+    poly([(316, 884), (428, 884), (412, 986), (332, 986)], (52, 140, 200), (34, 104, 164))
+    ellipse(372, 884, 56, 15, (190, 232, 248))
+    for ix, iy, ir in ((342, 876, 17), (378, 866, 20), (408, 878, 15)):
+        poly([(ix - ir, iy), (ix, iy - ir), (ix + ir, iy), (ix, iy + ir * 0.6)],
+             (232, 250, 255))
+    bez((322, 890), (372, 822), (422, 890), 8, (34, 104, 164))
+    # beach ball
+    dot(902, 918, 58, (255, 255, 255))
+    ring(902, 918, 58, 58, 4, lambda a: (170, 170, 180))
+    for a0, col in ((-2.6, RED), (-0.5, (52, 140, 220)), (1.6, (250, 196, 52))):
+        ring(902, 918, 40, 40, 34, lambda a, c=col: c, a0, a0 + 1.15)
+    dot(902, 918, 13, (255, 255, 255))
+    # starfish + shells
+    cx0, cy0 = 150, 958
+    for k in range(5):
+        a = -math.pi / 2 + k * 2 * math.pi / 5
+        line(cx0, cy0, cx0 + 44 * math.cos(a), cy0 + 44 * math.sin(a), 24, (246, 140, 70))
+    dot(cx0, cy0, 17, (250, 162, 92))
+    for shx, shy in ((238, 1002), (520, 1006), (700, 1010)):
+        ellipse(shx, shy, 22, 13, (255, 214, 206))
+        line(shx - 14, shy + 4, shx + 14, shy + 4, 4, (232, 160, 150))
+    # crab fanning the hero with a leaf, bottom right of the puddle
+    ellipse(836, 992, 40, 26, (232, 84, 52), (196, 56, 38))
+    dot(820, 962, 9, (255, 255, 255))
+    dot(852, 962, 9, (255, 255, 255))
+    dot(820, 964, 4.5, INK)
+    dot(852, 964, 4.5, INK)
+    dot(782, 966, 21, (232, 84, 52))
+    dot(892, 970, 19, (232, 84, 52))
+    for lx in (806, 836, 866):
+        line(lx, 1010, lx - 14, 1024, 8, (196, 56, 38))
+    bez((782, 952), (752, 926), (736, 934), 8, (196, 56, 38))
+    poly([(706, 904), (736, 922), (730, 956), (700, 940)], (232, 250, 255))
+    polyline([(706, 904), (736, 922), (730, 956), (700, 940), (706, 904)], 4, (150, 205, 232))
+    line(706, 904, 718, 930, 4, (190, 230, 248))
+
+
+def main():
+    draw()
+    # 2x2 box downsample
+    raw = bytearray()
+    src = buf
+    stride = DW * 3
+    for y in range(H):
+        raw.append(0)
+        r0 = (2 * y) * stride
+        r1 = r0 + stride
+        row = bytearray(W * 3)
+        j = 0
+        for x in range(W):
+            i = r0 + x * 6
+            k = r1 + x * 6
+            row[j] = (src[i] + src[i + 3] + src[k] + src[k + 3]) >> 2
+            row[j + 1] = (src[i + 1] + src[i + 4] + src[k + 1] + src[k + 4]) >> 2
+            row[j + 2] = (src[i + 2] + src[i + 5] + src[k + 2] + src[k + 5]) >> 2
+            j += 3
+        raw += row
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data +
+                struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(bytes(raw), 6)) +
+           chunk(b"IEND", b""))
+    out = os.environ.get("ENTRY_OUT") or "/output/entry.png"
+    folder = os.path.dirname(out)
+    if folder:
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError:
+            pass
+    with open(out, "wb") as f:
+        f.write(png)
+
+
+if __name__ == "__main__":
+    main()
